@@ -33,6 +33,7 @@ USER_AGENT = ("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKi
               "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
 
 MAX_CATEGORY_RETRY = 5     # 산업 구분 하나당 재시도 횟수
+PAGE_CHANGE_TIMEOUT = 30   # 페이지 번호를 누른 뒤 목록이 바뀔 때까지 기다리는 최대 시간(초)
 
 LIST_COUNT = (By.XPATH, '//*[@id="_pro"]/ul[2]/li')
 ALL_TAB = (By.XPATH, '//*[@id="form1"]/div[2]/ul/li[4]/a/span')
@@ -44,6 +45,10 @@ MISSING = (TimeoutException, NoSuchElementException, StaleElementReferenceExcept
 
 class PageNotUpdated(Exception):
     """다음 페이지를 눌렀는데 목록이 그대로인 경우"""
+
+
+class DeadlineReached(Exception):
+    """Actions job 제한 시간 전에 결과를 저장하고 끝내기 위한 신호"""
 
 
 def new_driver():
@@ -106,9 +111,31 @@ def read_list_item(driver, j):
     return name, job, call, pf
 
 
+def first_item_name(driver):
+    """목록 첫 번째 사람 이름 (페이지가 바뀌었는지 확인용)"""
+    pf = driver.find_element(By.CSS_SELECTOR, '#_pro > ul.lawyer_profile > li:nth-child(1)')
+    job = txt(pf.find_element(By.XPATH, './/div/span[1]/a/span')).strip()
+    return txt(pf.find_element(By.XPATH, './/div/span[1]/a')).replace(job, "").strip()
+
+
+def wait_list_changed(driver, old_name, timeout=PAGE_CHANGE_TIMEOUT):
+    """목록 첫 사람이 old_name에서 바뀔 때까지 기다림. 바뀌면 True"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if first_item_name(driver) != old_name:
+                return True
+        except MISSING:
+            pass  # 목록을 다시 그리는 중
+        time.sleep(1)
+    return False
+
+
 def goto_next_page(driver, current_idx):
     """다음 페이지로 이동. 마지막 페이지면 False.
-    find_elements는 요소가 없으면 빈 리스트를 줄 뿐이라, 드라이버 오류만 위로 올라감."""
+    사이트가 느릴 때 고정 대기(4초)로는 목록이 안 바뀐 채 진행되는 문제가 있어,
+    첫 사람 이름이 실제로 바뀔 때까지 최대 30초 기다리고, 안 바뀌면 한 번 더 누름."""
+    old_name = first_item_name(driver)
     target = f'//div[@class="paging"]//a[text()="{current_idx + 1}"]'
     btns = driver.find_elements(By.XPATH, target)
     if not btns:
@@ -122,7 +149,14 @@ def goto_next_page(driver, current_idx):
         except TimeoutException:
             return False
     js_click(driver, btns[0])
-    time.sleep(4)
+    if not wait_list_changed(driver, old_name):
+        print(f"  {current_idx + 1} page 목록이 안 바뀌어 한 번 더 누릅니다.")
+        btns = driver.find_elements(By.XPATH, target)
+        if btns:
+            js_click(driver, btns[0])
+        if not wait_list_changed(driver, old_name):
+            raise PageNotUpdated(f"{current_idx + 1} page로 넘어가지 않습니다 (첫 사람: {old_name})")
+    time.sleep(1)
     return True
 
 
@@ -255,20 +289,30 @@ def scrape_profile(driver, pf):
 
 
 # ---------------------------------------------------------------- 산업 구분 하나
-def crawl_category(driver, num, rec):
-    """처음부터 다시 돌아도 이미 수집한 사람은 건너뛰므로, 실패 후 재시도하면 이어서 진행됨"""
+def crawl_category(driver, num, rec, progress, deadline):
+    """
+    progress[num]: 이 구분에서 마지막으로 작업하던 페이지.
+    재시도할 때는 그 페이지까지 목록을 읽지 않고 페이지 번호만 눌러 바로 이동하고,
+    거기서부터 이미 수집한 사람은 건너뛰며 이어서 진행함.
+    """
     cat_name = open_category(driver, num)
-    print(f"----- [{num}] {cat_name} -----")
-    page, prev_first = 1, None
+    resume_page = progress.get(num, 1)
+    print(f"----- [{num}] {cat_name} -----" + (f" ({resume_page} page부터 이어서)" if resume_page > 1 else ""))
+    page = 1
+    while page < resume_page:  # 이미 끝낸 페이지는 읽지 않고 넘김
+        if not goto_next_page(driver, page):
+            print("  마지막 페이지")
+            return
+        page += 1
+
     while True:
+        progress[num] = page
         n = len(wait_all(driver, LIST_COUNT))
         print(f"  {page} page ({n}명)")
         for j in range(1, n + 1):
+            if time.time() > deadline:
+                raise DeadlineReached()
             name, job, call, pf = read_list_item(driver, j)
-            if j == 1:
-                if name == prev_first:
-                    raise PageNotUpdated(f"{page} page 목록이 이전 페이지와 같습니다 (첫 사람: {name})")
-                prev_first = name
 
             key = (name, job, call)
             if rec.is_done(key) or rec.is_given_up(key):
@@ -307,7 +351,10 @@ def main():
     parser.add_argument("--start", type=int, required=True, help="시작 li 번호 (포함)")
     parser.add_argument("--end", type=int, default=None, help="끝 li 번호 (미포함). 생략하면 끝까지")
     parser.add_argument("--tag", required=True, help="출력 파일명 꼬리표 (예: no1)")
+    parser.add_argument("--time-limit", type=int, default=320,
+                        help="이 시간(분)이 지나면 수집을 멈추고 결과를 저장 (Actions job 제한 340분보다 짧게)")
     args = parser.parse_args()
+    deadline = time.time() + args.time_limit * 60
 
     # 이전 명단을 넘기지 않음 → 이 스크립트는 퇴사 판정을 하지 않고, merge에서 전체를 모아 판정
     rec = Recorder("Kim_and_Chang", pd.DataFrame(), suffix=args.tag)
@@ -319,18 +366,29 @@ def main():
         end = n + 1
     print(f"li[{args.start}] ~ li[{end - 1}] 수집 → {rec.csv_path}")
 
-    for num in tqdm.tqdm(range(args.start, end)):
-        for attempt in range(1, MAX_CATEGORY_RETRY + 1):
-            try:
-                if driver is None:
-                    driver = new_driver()
-                crawl_category(driver, num, rec)
-                break
-            except Exception as e:
-                driver = recover(driver, e, f"li[{num}]", attempt, MAX_CATEGORY_RETRY)
-        else:
-            rec.unit_failed(f"li[{num}]")
-        rec.save()  # 구분 하나 끝날 때마다 저장 (중간에 죽어도 결과가 남도록)
+    progress = {}  # 구분별로 작업하던 페이지
+    nums = list(range(args.start, end))
+    for idx, num in enumerate(tqdm.tqdm(nums)):
+        try:
+            for attempt in range(1, MAX_CATEGORY_RETRY + 1):
+                try:
+                    if driver is None:
+                        driver = new_driver()
+                    crawl_category(driver, num, rec, progress, deadline)
+                    break
+                except DeadlineReached:
+                    raise
+                except Exception as e:
+                    driver = recover(driver, e, f"li[{num}]", attempt, MAX_CATEGORY_RETRY)
+            else:
+                rec.unit_failed(f"li[{num}]")
+        except DeadlineReached:
+            print(f"::warning::제한 시간 {args.time_limit}분이 지나 수집을 멈추고 결과를 저장합니다.")
+            for left in nums[idx:]:
+                rec.unit_failed(f"li[{left}] (시간 초과)")
+            break
+        finally:
+            rec.save()  # 구분 하나 끝날 때마다 저장 (중간에 죽어도 결과가 남도록)
 
     quit_driver(driver)
     rec.finish()  # 미완료면 status.json에 기록하고 실패 코드로 종료

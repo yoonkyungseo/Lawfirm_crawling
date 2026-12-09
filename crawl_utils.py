@@ -30,7 +30,9 @@ PAGE_LOAD_TIMEOUT = 60    # get/back이 120초씩 멈춰 있지 않도록
 SAVE_EVERY = 20           # 이 인원마다 중간 저장
 
 DEAD_MARKERS = ("chrome not reachable", "session deleted", "disconnected", "invalid session id",
-                "no such window", "target window already closed", "tab crashed")
+                "no such window", "target window already closed", "tab crashed",
+                # 렌더러가 멈춘 상태. 같은 브라우저로 재시도하면 계속 같은 오류가 나므로 재시작 대상
+                "timed out receiving message from renderer")
 
 
 # ---------------------------------------------------------------- 오류 판별
@@ -60,7 +62,10 @@ def _get_service():
     return _service
 
 
-def create_driver(extra_args=(), page_load_strategy=None):
+def create_driver(extra_args=(), page_load_strategy="eager"):
+    """page_load_strategy="eager": HTML(DOM)만 준비되면 진행.
+    이미지·외부 스크립트 등 느린 리소스를 기다리다 60초 타임아웃이 나는 것을 막음.
+    요소는 각 스크립트의 WebDriverWait / sleep으로 기다리므로 수집 결과에는 영향 없음"""
     options = Options()
     options.add_argument("--headless")
     options.add_argument("--no-sandbox")
