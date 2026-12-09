@@ -1,0 +1,106 @@
+name: Monthly Law Firm Crawling
+
+on:
+  schedule:
+    # 매월 10일, 20일, 30일 00:00 UTC (한국 시간 오전 9시)
+    - cron: '0 0 10,20,30 * *'
+  workflow_dispatch:
+
+env:
+  TZ: Asia/Seoul
+  PYTHONUNBUFFERED: "1"
+
+jobs:
+  # 1) 크롤링: 병렬 실행. 각 job은 결과를 artifact로만 올리고 git push는 하지 않음
+  crawl:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340          # job당 6시간 제한 전에 끝내고 결과 업로드할 여유 확보
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: KC-no1,  cmd: "python Kim_and_Chang.py --start 1  --end 9  --tag no1"  }
+          - { id: KC-no2,  cmd: "python Kim_and_Chang.py --start 9  --end 18 --tag no2"  }
+          - { id: KC-no3,  cmd: "python Kim_and_Chang.py --start 18 --end 27 --tag no3"  }
+          - { id: KC-no4,  cmd: "python Kim_and_Chang.py --start 27 --end 40 --tag no4"  }
+          - { id: KC-no5,  cmd: "python Kim_and_Chang.py --start 40 --end 48 --tag no5"  }
+          - { id: KC-no6,  cmd: "python Kim_and_Chang.py --start 48 --end 57 --tag no6"  }
+          - { id: KC-no7,  cmd: "python Kim_and_Chang.py --start 57 --end 67 --tag no7"  }
+          - { id: KC-no8,  cmd: "python Kim_and_Chang.py --start 67 --end 76 --tag no8"  }
+          - { id: KC-no9,  cmd: "python Kim_and_Chang.py --start 76 --end 86 --tag no9"  }
+          - { id: KC-no10, cmd: "python Kim_and_Chang.py --start 86 --tag no10"          }
+          - { id: BKL,      cmd: "python BKL.py"      }
+          - { id: Lee_Ko,   cmd: "python Lee_Ko.py"   }
+          - { id: Shin_Kim, cmd: "python Shin_Kim.py" }
+          - { id: Hwawoo,   cmd: "python Hwawoo.py"   }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.3'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run crawling script
+        run: ${{ matrix.cmd }}
+
+      # 성공/실패와 관계없이, 이번 실행에서 새로 생기거나 바뀐 data/ 파일만 모아서 업로드
+      - name: Collect output files
+        if: always()
+        run: |
+          mkdir -p _out
+          { git ls-files --others -z data/; git diff --name-only -z data/; } \
+            | xargs -0 -r cp --parents -t _out
+          find _out -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: data-${{ matrix.id }}
+          path: _out/
+          if-no-files-found: warn
+          retention-days: 14
+
+  # 2) 병합 + 커밋: 크롤링이 일부 실패해도 실행. push는 여기서 한 번만
+  finalize:
+    needs: crawl
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.3'
+
+      - name: Install pandas
+        run: pip install pandas
+
+      - name: Download all crawl results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: data-*
+          merge-multiple: true
+          path: .            # artifact 안에 data/YYYY-MM-DD/... 구조가 그대로 들어 있음
+
+      - name: Merge Kim & Chang
+        run: python merge_Kim_and_Chang.py --parts 10
+
+      - name: Commit and push
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -f data/
+          if git diff --cached --quiet; then
+            echo "변경 사항 없음"
+            exit 0
+          fi
+          git commit -m "Auto-update: Data for $(date +'%Y-%m-%d')"
+          git pull --rebase origin master
+          git push origin master

@@ -1,0 +1,340 @@
+"""
+김앤장 구성원 크롤러 (통합본)
+
+사용법:
+    python Kim_and_Chang.py --start 1 --end 9 --tag no1      # li[1] ~ li[8]
+    python Kim_and_Chang.py --start 86 --tag no10            # li[86] ~ 끝까지
+
+출력:
+    data/YYYY-MM-DD/Kim_and_Chang_YYMMDD_{tag}.csv           # 수집 결과 (산업 구분 하나 끝날 때마다 저장)
+    data/YYYY-MM-DD/Kim_and_Chang_YYMMDD_{tag}.status.json   # 완료 여부, 실패한 구분/인원
+
+드라이버 생성·오류 판별·저장은 crawl_utils.py 공통 모듈을 사용합니다.
+신규(Y) / 퇴사(Out) 판정은 merge_Kim_and_Chang.py에서 전체 결과를 모은 뒤 한 번에 합니다.
+"""
+import argparse
+import time
+import warnings
+
+import pandas as pd
+import tqdm
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
+
+from crawl_utils import Recorder, create_driver, quit_driver, recover
+
+warnings.filterwarnings("ignore")
+
+BASE_URL = "https://www.kimchang.com/ko/professionals/index.kc"
+COMPANY = "김앤장"
+USER_AGENT = ("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+
+MAX_CATEGORY_RETRY = 5     # 산업 구분 하나당 재시도 횟수
+
+LIST_COUNT = (By.XPATH, '//*[@id="_pro"]/ul[2]/li')
+ALL_TAB = (By.XPATH, '//*[@id="form1"]/div[2]/ul/li[4]/a/span')
+CATEGORY_ITEMS = (By.XPATH, '//*[@id="keyWordTab4"]/li')
+
+# 항목이 없을 때 나는 "정상적인" 오류. 드라이버가 죽은 오류(urllib3 계열)는 여기 없으므로 위로 올라감
+MISSING = (TimeoutException, NoSuchElementException, StaleElementReferenceException, IndexError)
+
+
+class PageNotUpdated(Exception):
+    """다음 페이지를 눌렀는데 목록이 그대로인 경우"""
+
+
+def new_driver():
+    return create_driver(extra_args=[USER_AGENT])
+
+
+# ---------------------------------------------------------------- 공통 헬퍼
+def wait_one(ctx, locator, timeout=15):
+    return WebDriverWait(ctx, timeout).until(EC.presence_of_element_located(locator))
+
+
+def wait_all(ctx, locator, timeout=15):
+    return WebDriverWait(ctx, timeout).until(EC.presence_of_all_elements_located(locator))
+
+
+def txt(el):
+    return el.get_attribute("textContent")
+
+
+def js_click(driver, el):
+    driver.execute_script("arguments[0].click();", el)
+
+
+def scroll_to(driver, el):
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", el)
+
+
+def join_texts(elements, skip_empty=False):
+    out = []
+    for el in elements:
+        t = txt(el).replace('\n', ' ').strip()
+        if t or not skip_empty:
+            out.append(t)
+    return '###'.join(out)
+
+
+# ---------------------------------------------------------------- 목록 페이지
+def open_main(driver):
+    driver.get(BASE_URL)
+    time.sleep(3)
+    js_click(driver, wait_one(driver, ALL_TAB))
+
+
+def open_category(driver, num):
+    open_main(driver)
+    practice = wait_one(driver, (By.XPATH, f'//*[@id="keyWordTab4"]/li[{num}]/a'))
+    scroll_to(driver, practice)
+    name = txt(practice).strip()
+    js_click(driver, practice)
+    time.sleep(5)
+    return name
+
+
+def read_list_item(driver, j):
+    pf = wait_one(driver, (By.CSS_SELECTOR, f'#_pro > ul.lawyer_profile > li:nth-child({j})'))
+    scroll_to(driver, pf)
+    job = txt(wait_one(pf, (By.XPATH, './/div/span[1]/a/span'))).strip()
+    name = txt(wait_one(pf, (By.XPATH, './/div/span[1]/a'))).replace(job, "").strip()
+    call = txt(wait_one(pf, (By.XPATH, './/div/span[2]'))).replace('T.', '')
+    return name, job, call, pf
+
+
+def goto_next_page(driver, current_idx):
+    """다음 페이지로 이동. 마지막 페이지면 False.
+    find_elements는 요소가 없으면 빈 리스트를 줄 뿐이라, 드라이버 오류만 위로 올라감."""
+    target = f'//div[@class="paging"]//a[text()="{current_idx + 1}"]'
+    btns = driver.find_elements(By.XPATH, target)
+    if not btns:
+        nxt = driver.find_elements(By.XPATH, '//div[@class="paging"]//a[@class="next hidden_text"]')
+        if not nxt:
+            return False
+        js_click(driver, nxt[0])
+        time.sleep(4)
+        try:
+            btns = [WebDriverWait(driver, 15).until(EC.element_to_be_clickable((By.XPATH, target)))]
+        except TimeoutException:
+            return False
+    js_click(driver, btns[0])
+    time.sleep(4)
+    return True
+
+
+# ---------------------------------------------------------------- 상세 페이지
+def parse_activity(extra):
+    activity_lst = wait_all(extra, (By.CSS_SELECTOR, ' ul.field_history > *'))
+    imsi_tit = []
+    for plus_act in activity_lst:
+        if plus_act.tag_name == "div":
+            t = txt(plus_act).strip()
+            if t:
+                imsi_tit.append(t)
+    raw = txt(wait_one(extra, (By.CSS_SELECTOR, ' ul.field_history'))) \
+        .replace('\n[', '###').replace(']\n', '@#@').strip()
+    if raw and raw[0] == '[' and '@#@' in raw:
+        raw = raw[1:]
+    activity = ""
+    for line in raw.split('\n'):
+        act_txt = line.strip()
+        if act_txt in imsi_tit:
+            title = act_txt[1:-1] if (act_txt[0] == '[' and act_txt[-1] == ']') else act_txt
+            activity += f'{title}@#@' if not activity else f'###{title}@#@'
+        elif act_txt:
+            if not activity or activity[-3:] == '@#@':
+                activity += act_txt
+            else:
+                activity += f'@@@{act_txt}'
+    return activity
+
+
+def parse_awards(extra):
+    try:
+        return '###'.join(txt(a).strip() for a in wait_all(extra, (By.XPATH, './/div/ul[1]/li')))
+    except MISSING:
+        texts = (txt(p).strip() for p in wait_all(extra, (By.XPATH, './/div/p')))
+        return '###'.join(t for t in texts if t)
+
+
+def parse_performance(extra):
+    perf_lst = wait_all(extra, (By.XPATH, './/div[@class="box_open"]//*'))
+    imsi_tit, imsi_cont, imsi_cont_lst = [], "", []
+    for perf in perf_lst:
+        if perf.tag_name == 'strong':
+            t = txt(perf).replace("[", "").replace("]", "").strip()
+            if t:
+                imsi_tit.append(t)
+            if imsi_cont:
+                imsi_cont_lst.append(imsi_cont)
+                imsi_cont = ""
+        elif perf.tag_name == "li":
+            t = txt(perf).strip()
+            imsi_cont = f'{imsi_cont},{t}' if imsi_cont else t
+        elif perf.tag_name == 'p' and txt(perf).strip() != "":
+            imsi_cont = txt(perf).replace('\n[', '###').replace(']\n', '@#@').replace('\n', '').replace('[', '').strip()
+    if imsi_tit and imsi_cont:
+        imsi_cont_lst.append(imsi_cont)
+    if imsi_tit:
+        return '###'.join(f'{t}@#@{c}' for t, c in zip(imsi_tit, imsi_cont_lst))
+    return imsi_cont
+
+
+def parse_profile(driver):
+    row = {}
+    # 필수 항목: 없으면 예외 → 이 사람 재시도
+    row['email'] = txt(wait_one(driver, (By.XPATH, "//a[contains(@href, 'mailto:')]"))).strip()
+    row['related_fields'] = join_texts(wait_all(driver, (By.CSS_SELECTOR, 'div.tag_area.pc > div.left_tag li')))
+    row['career'] = join_texts(
+        wait_all(driver, (By.XPATH, '//*[@id="career"]/*[@class="bullet_list"][1]//*')), skip_empty=True)
+
+    # 선택 항목: "없음"(MISSING)만 빈칸 처리. 드라이버 오류는 그대로 위로 올라감
+    try:
+        row['introduction'] = ''.join(
+            txt(p).replace('\n', ' ').strip() for p in wait_all(driver, (By.CSS_SELECTOR, '.top_text.hidden_area p')))
+    except MISSING:
+        row['introduction'] = ""
+
+    try:
+        row['education'] = join_texts(
+            wait_all(driver, (By.XPATH, '//*[@id="career"]/*[@class="bullet_list"][2]//*')))
+    except MISSING:
+        row['education'] = ""
+
+    try:
+        eli_lst = wait_all(driver, (By.XPATH, '//*[@id="career"]/*[@class="bullet_list"][3]//*'))
+        if eli_lst[0].tag_name == "ul":
+            eli_lst = wait_all(eli_lst[0], (By.XPATH, './/*'))
+        row['eligibility'] = join_texts(eli_lst)
+    except MISSING:
+        row['eligibility'] = ""
+
+    try:
+        row['language'] = join_texts(wait_all(driver, (By.CSS_SELECTOR, '#career > p.lang')))
+    except MISSING:
+        row['language'] = ""
+
+    row['awards'] = row['activity'] = row['performance'] = ""
+    try:
+        extra_bullet = wait_all(driver, (By.XPATH, '//*[@id="career"]/div[2]/div'))
+    except MISSING:
+        extra_bullet = []
+    for extra in extra_bullet:
+        main_activity = wait_one(extra, (By.XPATH, './/h4/a'))
+        title = txt(main_activity).strip()
+        if "주요 활동" in title:
+            js_click(driver, main_activity)
+            for act in wait_all(extra, (By.XPATH, './/div/h5')):
+                h5 = txt(act).strip()
+                if h5 == "수상":
+                    row['awards'] = parse_awards(extra)
+                elif h5 == "저서 및 외부활동":
+                    row['activity'] = parse_activity(extra)
+        elif "주요 실적" in title:
+            row['performance'] = parse_performance(extra)
+
+    row['assessment'] = ""
+    return row
+
+
+def scrape_profile(driver, pf):
+    img = wait_one(pf, (By.CSS_SELECTOR, "img"))
+    anchor = wait_one(pf, (By.CSS_SELECTOR, "p.img a"))
+    driver.execute_script("arguments[0].setAttribute('target', '_self');", anchor)
+    js_click(driver, img)
+    time.sleep(2)
+    row = parse_profile(driver)
+    row['url'] = driver.current_url
+    driver.back()
+    time.sleep(2)
+    return row
+
+
+# ---------------------------------------------------------------- 산업 구분 하나
+def crawl_category(driver, num, rec):
+    """처음부터 다시 돌아도 이미 수집한 사람은 건너뛰므로, 실패 후 재시도하면 이어서 진행됨"""
+    cat_name = open_category(driver, num)
+    print(f"----- [{num}] {cat_name} -----")
+    page, prev_first = 1, None
+    while True:
+        n = len(wait_all(driver, LIST_COUNT))
+        print(f"  {page} page ({n}명)")
+        for j in range(1, n + 1):
+            name, job, call, pf = read_list_item(driver, j)
+            if j == 1:
+                if name == prev_first:
+                    raise PageNotUpdated(f"{page} page 목록이 이전 페이지와 같습니다 (첫 사람: {name})")
+                prev_first = name
+
+            key = (name, job, call)
+            if rec.is_done(key) or rec.is_given_up(key):
+                continue
+            try:
+                row = scrape_profile(driver, pf)
+            except Exception:
+                rec.record_fail(key)
+                raise
+            row.update(company=COMPANY, name=name, job=job, call=call, new="")  # new는 merge에서 판정
+            rec.add(key, row)  # 수집에 성공한 뒤에만 등록
+            print(f"  {name} {job} {call}")
+
+        if not goto_next_page(driver, page):
+            print("  마지막 페이지")
+            return
+        page += 1
+
+
+# ---------------------------------------------------------------- main
+def count_categories():
+    driver = None
+    for attempt in range(1, 4):
+        try:
+            if driver is None:
+                driver = new_driver()
+            open_main(driver)
+            return len(wait_all(driver, CATEGORY_ITEMS)), driver
+        except Exception as e:
+            driver = recover(driver, e, "산업 구분 개수 확인", attempt, 3)
+    raise RuntimeError("산업 구분 개수를 확인하지 못했습니다.")
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--start", type=int, required=True, help="시작 li 번호 (포함)")
+    parser.add_argument("--end", type=int, default=None, help="끝 li 번호 (미포함). 생략하면 끝까지")
+    parser.add_argument("--tag", required=True, help="출력 파일명 꼬리표 (예: no1)")
+    args = parser.parse_args()
+
+    # 이전 명단을 넘기지 않음 → 이 스크립트는 퇴사 판정을 하지 않고, merge에서 전체를 모아 판정
+    rec = Recorder("Kim_and_Chang", pd.DataFrame(), suffix=args.tag)
+
+    driver = None
+    end = args.end
+    if end is None:
+        n, driver = count_categories()
+        end = n + 1
+    print(f"li[{args.start}] ~ li[{end - 1}] 수집 → {rec.csv_path}")
+
+    for num in tqdm.tqdm(range(args.start, end)):
+        for attempt in range(1, MAX_CATEGORY_RETRY + 1):
+            try:
+                if driver is None:
+                    driver = new_driver()
+                crawl_category(driver, num, rec)
+                break
+            except Exception as e:
+                driver = recover(driver, e, f"li[{num}]", attempt, MAX_CATEGORY_RETRY)
+        else:
+            rec.unit_failed(f"li[{num}]")
+        rec.save()  # 구분 하나 끝날 때마다 저장 (중간에 죽어도 결과가 남도록)
+
+    quit_driver(driver)
+    rec.finish()  # 미완료면 status.json에 기록하고 실패 코드로 종료
+
+
+if __name__ == "__main__":
+    main()
