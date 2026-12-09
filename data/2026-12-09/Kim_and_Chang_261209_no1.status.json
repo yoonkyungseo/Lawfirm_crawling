@@ -1,0 +1,20 @@
+{
+  "prefix": "Kim_and_Chang_no1",
+  "collected": 466,
+  "failed_units": [
+    "li[7]"
+  ],
+  "skipped_people": [
+    [
+      "유진",
+      "외국변호사",
+      "T02-3703-1463 "
+    ],
+    [
+      "김헌식",
+      "변리사",
+      "T02-2122-3543 "
+    ]
+  ],
+  "complete": false
+}
