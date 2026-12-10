@@ -5,9 +5,9 @@
 - 드라이버가 죽은 오류(ReadTimeoutError 등) 판별
 - 수집 결과 기록, 중간 저장, 퇴사자 판정, 상태 파일
 """
-import glob
 import json
 import os
+import re
 import sys
 import time
 import traceback
@@ -116,20 +116,59 @@ def recover(driver, e, label, attempt, max_attempts, wait=None):
     return driver
 
 
+# ---------------------------------------------------------------- 실행 정보
+def run_info():
+    """
+    이번 실행의 (날짜 폴더 'YYYY-MM-DD', 'YYMMDD', 실행 꼬리표).
+    - Actions에서는 prepare job이 정한 RUN_DATE / RUN_SUFFIX를 모든 job이 똑같이 씀
+      (오늘 첫 실행이면 RUN_SUFFIX="", 같은 날 두 번째부터는 "_HHMM")
+    - 로컬 실행처럼 값이 없으면 날짜는 오늘, 꼬리표는 None(= Recorder가 파일 존재 여부로 판단)
+    """
+    date_folder = os.environ.get("RUN_DATE") or datetime.now().strftime("%Y-%m-%d")
+    yymmdd = date_folder.replace("-", "")[2:]
+    run_suffix = os.environ.get("RUN_SUFFIX")
+    if run_suffix and not re.fullmatch(r"_\d{4}", run_suffix):
+        raise ValueError(f"RUN_SUFFIX 형식이 올바르지 않습니다: {run_suffix!r} (예: _1625)")
+    return date_folder, yymmdd, run_suffix
+
+
+def result_pattern(prefix):
+    """결과 파일명: {prefix}_YYMMDD.csv 또는 {prefix}_YYMMDD_HHMM.csv (분할 파일 _no1 등은 제외)"""
+    return re.compile(rf"^{re.escape(prefix)}_(\d{{6}})(?:_(\d{{4}}))?\.csv$")
+
+
+def find_latest_result(prefix, before_folder):
+    """before_folder(YYYY-MM-DD)보다 이전 날짜 중, 해당 로펌 결과 파일이 있는 가장 최근 폴더의
+    가장 마지막 실행 파일 경로. 같은 날 여러 번 돌렸다면 _HHMM이 가장 늦은 것(꼬리표 없는 파일이 첫 실행)."""
+    pat = result_pattern(prefix)
+    try:
+        folders = sorted((f for f in os.listdir('data')
+                          if os.path.isdir(os.path.join('data', f)) and f < before_folder), reverse=True)
+    except FileNotFoundError:
+        return None
+    for f in folders:
+        runs = []
+        for name in os.listdir(os.path.join('data', f)):
+            m = pat.match(name)
+            if m:
+                runs.append((m.group(2) or "0000", name))
+        if runs:
+            return os.path.join('data', f, max(runs)[1])
+    return None
+
+
 # ---------------------------------------------------------------- 이전 결과
 def load_previous(prefix):
-    """기존 스크립트와 같은 방식: 가장 최근 폴더의 {prefix}*.csv에서 재직자(Out 제외)만"""
-    try:
-        folders = sorted(f for f in os.listdir('data') if os.path.isdir(os.path.join('data', f)))
-        old_files = glob.glob(os.path.join('data', folders[-1], f"{prefix}*.csv")) if folders else []
-    except FileNotFoundError:
-        old_files = []
-    if not old_files:
+    """오늘(이번 실행 날짜)보다 이전의 가장 최근 결과에서 재직자(Out 제외)만.
+    같은 날 다시 돌려도 오전 결과가 아니라 지난번 정기 실행과 비교하도록 김앤장 merge와 같은 기준을 씀."""
+    date_folder, _, _ = run_info()
+    path = find_latest_result(prefix, date_folder)
+    if path is None:
         print("참고할 이전 파일이 존재하지 않습니다.")
         return pd.DataFrame(), set()
-    print(f"참고할 이전 파일을 찾았습니다: {old_files[0]}")
-    df_old = pd.read_csv(old_files[0])
-    print(f"저번 달 총 인원 수 : {len(df_old)}, 저번 달 퇴사자: {len(df_old.loc[df_old['new'] == 'Out'])}")
+    print(f"참고할 이전 파일을 찾았습니다: {path}")
+    df_old = pd.read_csv(path)
+    print(f"저번 총 인원 수 : {len(df_old)}, 저번 퇴사자: {len(df_old.loc[df_old['new'] == 'Out'])}")
     df_old = df_old.loc[df_old['new'] != "Out"]
     print(len(df_old), "명과 비교하여 퇴사자가 있는지 확인하겠습니다.")
     return df_old, set(df_old['url'].astype(str))
@@ -151,18 +190,34 @@ class Recorder:
         df_old : 이전 재직자 명단. 빈 DataFrame이면 퇴사 판정을 하지 않음
                  (김앤장처럼 분할 수집 후 merge에서 판정하는 경우)
         suffix : 분할 수집용 꼬리표 (예: no1 → Kim_and_Chang_YYMMDD_no1.csv)
+
+        파일명: 오늘 첫 실행        → {prefix}_YYMMDD[_no1].csv
+                같은 날 두 번째부터 → {prefix}_YYMMDD_HHMM[_no1].csv  (앞 실행 결과를 덮어쓰지 않음)
         """
-        today_folder = datetime.now().strftime("%Y-%m-%d")
-        today = datetime.now().strftime("%y%m%d")
-        os.makedirs(f"data/{today_folder}", exist_ok=True)
-        base = f"data/{today_folder}/{prefix}_{today}" + (f"_{suffix}" if suffix else "")
-        self.prefix = prefix + (f"_{suffix}" if suffix else "")
+        date_folder, yymmdd, run_suffix = run_info()
+        os.makedirs(f"data/{date_folder}", exist_ok=True)
+        tag = f"_{suffix}" if suffix else ""
+        if run_suffix is None:  # 로컬 실행: 같은 이름 파일이 이미 있으면 두 번째 실행으로 봄
+            exists = os.path.exists(f"data/{date_folder}/{prefix}_{yymmdd}{tag}.csv")
+            run_suffix = datetime.now().strftime("_%H%M") if exists else ""
+        base = f"data/{date_folder}/{prefix}_{yymmdd}{run_suffix}{tag}"
+        self.prefix = prefix + tag
         self.csv_path = f"{base}.csv"
         self.status_path = f"{base}.status.json"
+        self.started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        print(f"결과 파일: {self.csv_path}")
         self.df_old = df_old
         self.rows, self.done = [], set()
         self.fail = defaultdict(int)
         self.failed_units = []
+        # 시작하자마자 '실행 중(미완료)'으로 기록 → 중간에 강제 종료돼도 예전 '완료' 기록이 남지 않음.
+        # 정상적으로 끝나면 finish()가 실제 결과로 덮어씀
+        self._write_status({"prefix": self.prefix, "running": True, "complete": False,
+                            "started_at": self.started_at})
+
+    def _write_status(self, status):
+        with open(self.status_path, "w", encoding="utf-8") as f:
+            json.dump(status, f, ensure_ascii=False, indent=2)
 
     # --- 사람 단위
     def is_done(self, key):
@@ -174,6 +229,15 @@ class Recorder:
     def record_fail(self, key):
         self.fail[key] += 1
         print(f"  ! {' '.join(map(str, key))} 수집 실패 ({self.fail[key]}/{MAX_PERSON_FAIL})")
+
+    def given_up_keys(self):
+        """현재 건너뛴(포기한) 사람들의 key 목록"""
+        return [k for k, v in self.fail.items() if v >= MAX_PERSON_FAIL and k not in self.done]
+
+    def allow_retry(self, keys):
+        """건너뛴 사람들에게 다시 MAX_PERSON_FAIL번의 기회를 줌"""
+        for k in keys:
+            self.fail[k] = 0
 
     def give_up(self, key):
         self.fail[key] = max(self.fail[key], MAX_PERSON_FAIL)
@@ -217,13 +281,15 @@ class Recorder:
 
         status = {
             "prefix": self.prefix,
+            "running": False,
+            "started_at": self.started_at,
+            "finished_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "collected": len(self.rows),
             "failed_units": self.failed_units,
             "skipped_people": skipped,
             "complete": complete,
         }
-        with open(self.status_path, "w", encoding="utf-8") as f:
-            json.dump(status, f, ensure_ascii=False, indent=2)
+        self._write_status(status)
         print(json.dumps(status, ensure_ascii=False, indent=2))
 
         if complete:
