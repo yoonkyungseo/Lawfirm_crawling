@@ -45,6 +45,18 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
+      # 이 러너에서 각 로펌 사이트가 열리는지 미리 기록 (차단/지연 진단용, 실패해도 계속 진행)
+      - name: Check site reachability
+        continue-on-error: true
+        run: |
+          echo "runner IP: $(curl -s --max-time 10 https://api.ipify.org || echo unknown)"
+          for url in https://www.kimchang.com/ko/professionals/index.kc https://www.bkl.co.kr/law/member \
+                     https://www.leeko.com/leenko/member/memberList.do?lang=KR https://www.shinkim.com/kor/member \
+                     https://www.hwawoo.com/kor/professionals/members?lang=ko; do
+            curl -s -o /dev/null --max-time 60 -A "Mozilla/5.0" \
+              -w "%{http_code}  %{time_total}s  $url\n" "$url" || echo "FAIL  $url"
+          done
+
       - name: Run crawling script
         run: ${{ matrix.cmd }}
 
@@ -63,6 +75,7 @@ jobs:
           name: data-${{ matrix.id }}
           path: _out/
           if-no-files-found: warn
+          overwrite: true   # 'Re-run failed jobs'로 다시 돌릴 때 같은 이름 artifact를 덮어씀
           retention-days: 14
 
   # 2) 병합 + 커밋: 크롤링이 일부 실패해도 실행. push는 여기서 한 번만

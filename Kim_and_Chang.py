@@ -333,6 +333,27 @@ def crawl_category(driver, num, rec, progress, deadline):
 
 
 # ---------------------------------------------------------------- main
+def check_site(driver, tries=4):
+    """김앤장 첫 화면이 열리는지 확인. 실패하면 30, 60, 120초 간격으로 다시 시도.
+    끝내 안 열리면 (False, driver) — 이 러너에서는 사이트 접속이 안 되는 것"""
+    for attempt in range(1, tries + 1):
+        try:
+            if driver is None:
+                driver = new_driver()
+            start = time.time()
+            open_main(driver)
+            wait_all(driver, CATEGORY_ITEMS)
+            print(f"사이트 접속 확인 ({time.time() - start:.0f}초)")
+            return True, driver
+        except Exception as e:
+            print(f"사이트 접속 확인 실패 ({attempt}/{tries}): {type(e).__name__}")
+            quit_driver(driver)
+            driver = None
+            if attempt < tries:
+                time.sleep(30 * 2 ** (attempt - 1))
+    return False, driver
+
+
 def count_categories():
     driver = None
     for attempt in range(1, 4):
@@ -366,8 +387,18 @@ def main():
         end = n + 1
     print(f"li[{args.start}] ~ li[{end - 1}] 수집 → {rec.csv_path}")
 
-    progress = {}  # 구분별로 작업하던 페이지
+    ok, driver = check_site(driver)
     nums = list(range(args.start, end))
+    if not ok:
+        print("::error::이 러너에서 김앤장 사이트가 열리지 않습니다. 사이트가 이 IP를 막았거나 응답이 없는 상태입니다. "
+              "Actions 화면에서 'Re-run failed jobs'로 다른 러너에서 다시 실행해 주세요.")
+        for left in nums:
+            rec.unit_failed(f"li[{left}] (사이트 접속 불가)")
+        quit_driver(driver)
+        rec.finish()
+
+    progress = {}  # 구분별로 작업하던 페이지
+    failed_in_a_row = 0
     for idx, num in enumerate(tqdm.tqdm(nums)):
         try:
             for attempt in range(1, MAX_CATEGORY_RETRY + 1):
@@ -375,6 +406,7 @@ def main():
                     if driver is None:
                         driver = new_driver()
                     crawl_category(driver, num, rec, progress, deadline)
+                    failed_in_a_row = 0
                     break
                 except DeadlineReached:
                     raise
@@ -382,6 +414,16 @@ def main():
                     driver = recover(driver, e, f"li[{num}]", attempt, MAX_CATEGORY_RETRY)
             else:
                 rec.unit_failed(f"li[{num}]")
+                failed_in_a_row += 1
+                # 구분 2개가 연달아 통째로 실패하면 사이트 접속부터 다시 확인 → 안 되면 남은 구분은 시도하지 않음
+                if failed_in_a_row >= 2:
+                    ok, driver = check_site(driver)
+                    if not ok:
+                        print("::error::수집 도중 김앤장 사이트가 열리지 않게 되었습니다. 'Re-run failed jobs'로 다시 실행해 주세요.")
+                        for left in nums[idx + 1:]:
+                            rec.unit_failed(f"li[{left}] (사이트 접속 불가)")
+                        break
+                    failed_in_a_row = 0
         except DeadlineReached:
             print(f"::warning::제한 시간 {args.time_limit}분이 지나 수집을 멈추고 결과를 저장합니다.")
             for left in nums[idx:]:

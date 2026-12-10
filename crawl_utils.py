@@ -26,7 +26,7 @@ COLUMNS = ['company', 'name', 'job', 'call', 'email', 'introduction', 'related_f
            'eligibility', 'awards', 'assessment', 'performance', 'language', 'activity', 'url', 'new']
 
 MAX_PERSON_FAIL = 2       # 같은 사람에서 이만큼 실패하면 건너뜀
-PAGE_LOAD_TIMEOUT = 60    # get/back이 120초씩 멈춰 있지 않도록
+PAGE_LOAD_TIMEOUT = 110   # 느린 날을 견디되, Selenium 통신 제한(120초)보다 짧게 → ReadTimeoutError 대신 처리 가능한 TimeoutException
 SAVE_EVERY = 20           # 이 인원마다 중간 저장
 
 DEAD_MARKERS = ("chrome not reachable", "session deleted", "disconnected", "invalid session id",
@@ -99,7 +99,7 @@ def quit_driver(driver):
         pass
 
 
-def recover(driver, e, label, attempt, max_attempts, wait=5):
+def recover(driver, e, label, attempt, max_attempts, wait=None):
     """실패 로그를 남기고, 드라이버가 죽었으면 닫고 None을 돌려줌.
     새 드라이버는 다음 시도의 try 안에서 만들므로, 생성 실패도 재시도 횟수에 포함됨"""
     dead = driver is None or is_driver_dead(e)
@@ -108,7 +108,8 @@ def recover(driver, e, label, attempt, max_attempts, wait=5):
     print("-" * 30)
     traceback.print_exc()
     print("-" * 30)
-    time.sleep(wait)
+    # 사이트가 느리거나 일시적으로 막힌 경우를 위해 재시도 간격을 점점 늘림 (15, 30, 45 … 최대 90초)
+    time.sleep(wait if wait is not None else min(15 * attempt, 90))
     if dead:
         quit_driver(driver)
         return None
@@ -189,7 +190,7 @@ class Recorder:
     # --- 단위(카테고리 등)
     def unit_failed(self, unit):
         self.failed_units.append(unit)
-        print(f"::warning::{self.prefix}: {unit} 재시도 끝에 실패 → 일부만 수집됨")
+        print(f"::warning::{self.prefix}: {unit} 수집 실패 → 일부만 수집됨")
 
     # --- 저장
     def _skipped(self):
