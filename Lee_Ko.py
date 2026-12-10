@@ -8,13 +8,15 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from crawl_utils import Recorder, create_driver, is_driver_dead, load_previous, quit_driver
+from crawl_utils import (PageNotUpdated, Recorder, Runner, create_driver, is_driver_dead, load_previous,
+                         page_opens, quit_driver, wait_until)
 
 # 광장 크롤링 코드
 company = "광장"
 URL = "https://www.leeko.com/leenko/member/memberList.do?lang=KR"
 MAX_ATTEMPTS = 3      # 카테고리 하나당 시도 횟수 (재시도 시 이미 수집한 사람은 건너뜀)
-RETRY_WAIT = 60       # 재시도 전 대기 시간
+RETRY_WAIT = 60       # 재시도 전 대기 시간 (기존 값)
+MEMBER_LINKS = (By.XPATH, "//div[@class='leeko-member']/div[@class='mem-List']//a")  # 펼쳐진 구성원 수 확인용
 
 df_old, old_exist_data = load_previous("Lee_Ko")
 rec = Recorder("Lee_Ko", df_old)
@@ -139,7 +141,12 @@ def parse_detail(driver):
     }
 
 
-def crawl_category(driver, category):
+def count_members(driver):
+    return len(driver.find_elements(*MEMBER_LINKS))
+
+
+def crawl_category(driver, category, runner):
+    """카테고리 하나 수집. 더보기로 전부 펼친 뒤 차례로 (재시도 시 이미 수집한 사람은 건너뜀)"""
     driver.get(URL)
     driver.maximize_window()
     time.sleep(1)
@@ -162,11 +169,22 @@ def crawl_category(driver, category):
             button = wait_clickable_element(driver, (By.XPATH, '/html/body/div[1]/div/div/div[6]/a/strong'))
             driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", button)
             time.sleep(1)
+            before = count_members(driver)
             driver.execute_script("arguments[0].click();", button)
         except Exception as e:
             if is_driver_dead(e):
                 raise  # 드라이버 오류를 '더보기 없음'으로 착각하지 않도록
             break
+        # 목록이 실제로 늘어났는지 확인 (느릴 때 최대 30초 대기, 안 늘면 한 번 더 누름)
+        if not wait_until(lambda: count_members(driver) > before):
+            print("  더보기 후 목록이 늘지 않아 한 번 더 누릅니다.")
+            try:
+                driver.execute_script("arguments[0].click();", button)
+            except Exception as e:
+                if is_driver_dead(e):
+                    raise
+            if not wait_until(lambda: count_members(driver) > before):
+                raise PageNotUpdated(f"더보기를 눌러도 목록이 {before}명에서 늘지 않습니다")
 
     pf_lines = wait_presence_elements(driver, (By.XPATH, "//div[@class='leeko-member']/div[@class='mem-List']/div[@class='leeko-member__list']"))  # 구성원 리스트에서 한 줄씩 뽑기
     pf_lines_num = len(pf_lines)
@@ -175,6 +193,7 @@ def crawl_category(driver, category):
         pf_lst = wait_presence_elements(driver, (By.XPATH, f"//div[@class='leeko-member']/div[@class='mem-List']/div[@class='leeko-member__list'][{pf_lines_i}]//a"))  # 한 줄에서 pf 하나씩 뽑기
         pf_lst_num = len(pf_lst)
         for pf_lst_i in range(1, pf_lst_num + 1):
+            runner.check_time()
             pf = wait_presence_element(driver, (By.XPATH, f"//div[@class='leeko-member']/div[@class='mem-List']/div[@class='leeko-member__list'][{pf_lines_i}]//a[{pf_lst_i}]"))
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pf)  # 크롤링 pf로 화면 스크롤
             name = wait_presence_element(pf, (By.XPATH, './/div[2]/strong/span')).text
@@ -202,35 +221,17 @@ def crawl_category(driver, category):
                 driver.back()
                 time.sleep(3)
             except Exception:
-                rec.record_fail(key)
+                runner.person_failed(key, category)
                 raise  # 카테고리 처음부터 다시 (이미 수집한 사람은 건너뜀)
 
 
 def main():
     n_categories = count_categories()
-    category = 2
-    while category <= n_categories:
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            driver = None
-            try:
-                driver = new_driver()
-                crawl_category(driver, category)
-                break
-            except Exception as e:
-                print(f"카테고리 {category} 시도 {attempt}/{MAX_ATTEMPTS} 실패: {type(e).__name__}")
-                print("-" * 30)
-                traceback.print_exc()
-                print("-" * 30)
-                if attempt < MAX_ATTEMPTS:
-                    time.sleep(RETRY_WAIT)
-            finally:
-                quit_driver(driver)  # 실패해도 크롬을 반드시 닫음
-        else:
-            rec.unit_failed(f"카테고리 {category}")
-        rec.save()  # 카테고리 하나 끝날 때마다 중간 저장
-        category += 1
-    rec.finish()
-
+    # 재시도·2회차·접속 확인·제한 시간은 공통 엔진(Runner)이 처리
+    # 광장은 기존처럼 카테고리마다(재시도마다) 브라우저를 새로 띄우고, 재시도 전 60초 대기
+    runner = Runner("광장", rec, factory=new_driver, site_check=page_opens(URL), max_attempts=MAX_ATTEMPTS,
+                    retry_wait=RETRY_WAIT, fresh_driver_per_unit=True)
+    runner.run(range(2, n_categories + 1), crawl_category, label_of=lambda c: f"카테고리 {c}")
 
 if __name__ == "__main__":
     main()

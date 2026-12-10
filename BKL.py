@@ -1,5 +1,4 @@
 import time
-import traceback
 import warnings
 warnings.filterwarnings('ignore')
 
@@ -8,7 +7,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from crawl_utils import Recorder, create_driver, load_previous, quit_driver, reraise_if_dead
+from crawl_utils import PageNotUpdated, Recorder, Runner, load_previous, page_opens, reraise_if_dead, wait_until
 
 # 태평양 크롤링 코드
 company = "태평양"
@@ -141,38 +140,68 @@ def parse_detail(driver):
     }
 
 
-def click_more(driver, id, button_id):
+def click_more(driver, id, button_id, page):
     """더보기 버튼 클릭. 기존처럼 1회 + 재시도 1회 모두 15초 안에 못 찾으면 마지막으로 판단.
+    누른 뒤에는 다음 묶음(ul[page+1])이 실제로 생겼는지 확인 (최대 30초, 안 생기면 한 번 더 누름).
     드라이버 오류(ReadTimeoutError 등)는 여기서 잡지 않고 위로 올려서 드라이버를 재시작함"""
+    button_xpath = f'//*[@id="{id}"]/div[{button_id}]/button'
+    next_block = f'//*[@id="{id}"]/ul[{page + 1}]/li'
     for attempt in (1, 2):
         try:
-            button = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((By.XPATH, f'//*[@id="{id}"]/div[{button_id}]/button')))
+            button = WebDriverWait(driver, 15).until(EC.element_to_be_clickable((By.XPATH, button_xpath)))
             driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", button)
             driver.execute_script("arguments[0].click();", button)
             time.sleep(6)
-            return True
+            break
         except TimeoutException:
             if attempt == 1:
                 print("버튼 클릭을 재시도 합니다.")
-    return False
+    else:
+        return False
+
+    if not wait_until(lambda: driver.find_elements(By.XPATH, next_block)):
+        print(f"  더보기 후 {page + 1}번째 묶음이 안 보여 한 번 더 누릅니다.")
+        buttons = driver.find_elements(By.XPATH, button_xpath)
+        if buttons:
+            driver.execute_script("arguments[0].click();", buttons[0])
+        if not wait_until(lambda: driver.find_elements(By.XPATH, next_block)):
+            raise PageNotUpdated(f"더보기를 눌러도 {page + 1}번째 묶음이 나오지 않습니다")
+    return True
 
 
 # 주요 구성원 id = isMainY, button_id = 2
 # 관련 구성원 id = isMainN, button_id = 3
 # button_id는 "더보기 버튼" 클릭 시 XPATH 내 달라지는 div 리스트 넘버
-def bkl_crawling(driver, id, button_id):
+SECTIONS = [("isMainN", 3, "관련 구성원"), ("isMainY", 2, "주요 구성원")]
+
+
+def bkl_crawling(driver, section, runner):
+    """구분(관련/주요 구성원) 하나 수집. 재시도 때는 runner가 기억한 묶음(page)까지
+    더보기만 눌러 바로 이동하고, 이미 수집한 사람은 건너뜀"""
+    id, button_id, label = section
     page = 1
     driver.get(URL)
     driver.maximize_window()
     time.sleep(1)
 
+    resume_page = runner.resume_page(section)
+    if resume_page > 1:
+        print(f"[{label}] {resume_page}번째 묶음부터 이어서 진행합니다.")
+    while page < resume_page:  # 이미 끝낸 묶음은 읽지 않고 더보기만 누름
+        wait_presence_element(driver, (By.XPATH, f'//*[@id="{id}"]/ul[{page}]/li[1]/a[1]/div[1]'))
+        if not click_more(driver, id, button_id, page):
+            return
+        page += 1
+
     while True:
+        runner.set_page(section, page)
         scroll = wait_presence_element(driver, (By.XPATH, f'//*[@id="{id}"]/ul[{page}]/li[1]/a[1]/div[1]'))
         driver.execute_script("arguments[0].scrollIntoView(true);", scroll)
         time.sleep(1)
 
         pf_lst = wait_presence_elements(driver, (By.XPATH, f'//*[@id="{id}"]/ul[{page}]/li'))
         for i in range(1, len(pf_lst) + 1):
+            runner.check_time()
             pf = wait_presence_element(driver, (By.XPATH, f'//*[@id="{id}"]/ul[{page}]/li[{i}]/a[1]'))
             # 이름, 직업, 전화번호
             name = pf.find_element(By.XPATH, './/div[2]').text
@@ -200,10 +229,10 @@ def bkl_crawling(driver, id, button_id):
                 driver.back()
                 time.sleep(4)
             except Exception:
-                rec.record_fail(key)
-                raise  # 처음부터 다시 (이미 수집한 사람은 건너뜀)
+                runner.person_failed(key, section, page)
+                raise  # 이 구분을 다시 (기억한 묶음부터, 이미 수집한 사람은 건너뜀)
 
-        if not click_more(driver, id, button_id):
+        if not click_more(driver, id, button_id, page):
             print(f"현재 {page} 페이지까지 완료")
             print("더보기 버튼을 찾을 수 없습니다.")
             return
@@ -212,27 +241,11 @@ def bkl_crawling(driver, id, button_id):
 
 
 def main():
-    for section_id, button_id, label in [("isMainN", 3, "관련 구성원"), ("isMainY", 2, "주요 구성원")]:
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            driver = None
-            try:
-                driver = create_driver()
-                bkl_crawling(driver, section_id, button_id)
-                print("크롤링이 종료되어 브라우저를 닫습니다.")
-                break
-            except Exception as e:
-                print(f"[{label}] 시도 {attempt}/{MAX_ATTEMPTS} 실패: {type(e).__name__} → 브라우저를 새로 띄워 이어서 진행")
-                print("-" * 30)
-                traceback.print_exc()
-                print("-" * 30)
-                time.sleep(5)
-            finally:
-                quit_driver(driver)  # 실패해도 크롬을 반드시 닫음
-        else:
-            rec.unit_failed(label)
-        rec.save()
-    rec.finish()
-
+    # 재시도·2회차·접속 확인·제한 시간은 공통 엔진(Runner)이 처리
+    # 태평양은 기존처럼 구분마다(재시도마다) 브라우저를 새로 띄움
+    runner = Runner("태평양", rec, site_check=page_opens(URL), max_attempts=MAX_ATTEMPTS,
+                    fresh_driver_per_unit=True)
+    runner.run(SECTIONS, bkl_crawling, label_of=lambda sec: sec[2])
 
 if __name__ == "__main__":
     main()

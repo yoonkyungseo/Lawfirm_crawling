@@ -19,6 +19,9 @@ from selenium import webdriver
 from selenium.common.exceptions import InvalidSessionIdException, WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait
 from urllib3.exceptions import HTTPError as Urllib3HTTPError  # ReadTimeoutError, ProtocolError, MaxRetryError의 부모
 from webdriver_manager.chrome import ChromeDriverManager
 
@@ -302,3 +305,228 @@ class Recorder:
             print(f"::warning::{self.prefix}: 수집 미완료로 퇴사 판정을 생략했습니다. "
                   f"이전 명단에만 있는 {n}명은 '확인필요'로 남깁니다.")
         sys.exit(1)
+
+
+# ================================================================ 실행 엔진
+# 5개 크롤러가 같은 방식으로 재시도하도록 하는 공통 흐름.
+# 각 크롤러는 "단위(카테고리 등) 하나를 수집하는 함수"만 만들고, 나머지는 Runner가 처리함.
+#
+#   1회차: 모든 단위를 차례로. 단위마다 max_attempts번 시도 (멈춘 브라우저는 재시작)
+#   2회차: 1회차에서 실패한 단위 + 건너뛴 사람이 있는 단위만 다시
+#          (실패했던 페이지 / 건너뛴 사람이 있던 페이지부터 이어서)
+#   시작 전 사이트 접속 확인, 단위 2개 연속 실패 시 재확인, 제한 시간(기본 320분)
+
+TIME_LIMIT_MIN = 320       # Actions job 제한(340분)보다 짧게
+RETRY_PASS_WAIT = 60       # 1회차가 끝나고 2회차 시작 전 대기(초)
+PAGE_CHANGE_TIMEOUT = 30   # 페이지 넘기기/더보기 후 목록이 바뀔 때까지 기다리는 최대 시간(초)
+
+
+class DeadlineReached(Exception):
+    """제한 시간이 지나 결과를 저장하고 끝내기 위한 신호"""
+
+
+class PageNotUpdated(Exception):
+    """페이지 번호나 더보기를 눌렀는데 목록이 바뀌지 않은 경우"""
+
+
+def wait_until(condition, timeout=PAGE_CHANGE_TIMEOUT, interval=1):
+    """condition()이 True가 될 때까지 기다림. 요소가 다시 그려지는 중의 '없음' 오류는 무시"""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            if condition():
+                return True
+        except Exception as e:
+            reraise_if_dead(e)
+        time.sleep(interval)
+    return False
+
+
+def click_and_wait_change(driver, click, changed, what):
+    """click() 후 changed()가 True가 될 때까지 대기. 안 바뀌면 한 번 더 click(), 그래도 안 되면 PageNotUpdated"""
+    click()
+    if wait_until(changed):
+        return
+    print(f"  {what} 후 목록이 바뀌지 않아 한 번 더 누릅니다.")
+    click()
+    if not wait_until(changed):
+        raise PageNotUpdated(f"{what} 후 목록이 바뀌지 않습니다")
+
+
+def page_opens(url):
+    """사이트 접속 확인용: 주소가 열리고 본문이 보이면 성공"""
+    def check(driver):
+        driver.get(url)
+        WebDriverWait(driver, 30).until(EC.presence_of_element_located((By.TAG_NAME, "body")))
+    return check
+
+
+class Runner:
+    """
+    crawl_unit(driver, unit, runner) 를 받아 1·2회차로 실행.
+    crawl_unit 안에서 쓰는 것:
+      runner.needs_reload        : 이번 시도에서 페이지를 새로 열어야 하는지 (재시도이거나 새 브라우저)
+      runner.check_time()        : 사람 한 명 수집 전마다 호출 (제한 시간 확인)
+      runner.resume_page(unit)   : 이어서 시작할 페이지 (처음이면 1)
+      runner.set_page(unit, p)   : 지금 작업 중인 페이지 기록
+      runner.person_failed(key, unit, page) : 사람 수집 실패 기록 (2회차에서 그 페이지부터 다시 보기 위함)
+    """
+
+    def __init__(self, name, rec, factory=create_driver, site_check=None, max_attempts=5,
+                 retry_wait=None, fresh_driver_per_unit=False, time_limit_min=None):
+        self.name, self.rec, self.factory, self.site_check = name, rec, factory, site_check
+        self.max_attempts, self.retry_wait = max_attempts, retry_wait
+        self.fresh_driver_per_unit = fresh_driver_per_unit
+        limit = time_limit_min if time_limit_min is not None else float(os.environ.get("TIME_LIMIT_MIN", TIME_LIMIT_MIN))
+        self.time_limit_min = limit
+        self.deadline = time.time() + limit * 60
+        self.driver = None
+        self.progress = {}   # 단위 → 작업하던 페이지
+        self.where = {}      # 실패한 사람 → (단위, 페이지)
+        self.needs_reload = True
+
+    # ---------- crawl_unit 안에서 쓰는 것
+    def check_time(self):
+        if time.time() > self.deadline:
+            raise DeadlineReached()
+
+    def resume_page(self, unit):
+        return self.progress.get(unit, 1)
+
+    def set_page(self, unit, page):
+        self.progress[unit] = page
+
+    def person_failed(self, key, unit, page=None):
+        self.rec.record_fail(key)
+        self.where.setdefault(key, (unit, page))
+
+    # ---------- 내부
+    def _check_site(self, tries=4):
+        """사이트가 열리는지 확인. 실패하면 30, 60, 120초 간격으로 다시. 끝내 안 되면 False"""
+        if self.site_check is None:
+            return True
+        for attempt in range(1, tries + 1):
+            try:
+                if self.driver is None:
+                    self.driver = self.factory()
+                    self.needs_reload = True
+                start = time.time()
+                self.site_check(self.driver)
+                print(f"[{self.name}] 사이트 접속 확인 ({time.time() - start:.0f}초)")
+                if self.fresh_driver_per_unit:
+                    quit_driver(self.driver)
+                    self.driver = None
+                return True
+            except Exception as e:
+                print(f"[{self.name}] 사이트 접속 확인 실패 ({attempt}/{tries}): {type(e).__name__}")
+                quit_driver(self.driver)
+                self.driver = None
+                if attempt < tries:
+                    time.sleep(30 * 2 ** (attempt - 1))
+        return False
+
+    def _run_once(self, unit, crawl_unit, label):
+        """단위 하나를 최대 max_attempts번 시도. 성공하면 True"""
+        for attempt in range(1, self.max_attempts + 1):
+            created = False
+            try:
+                if self.driver is None:
+                    self.driver = self.factory()
+                    created = True
+                self.needs_reload = created or attempt > 1
+                crawl_unit(self.driver, unit, self)
+                return True
+            except DeadlineReached:
+                raise
+            except Exception as e:
+                self.driver = recover(self.driver, e, label, attempt, self.max_attempts, wait=self.retry_wait)
+            finally:
+                if self.fresh_driver_per_unit:
+                    quit_driver(self.driver)
+                    self.driver = None
+        return False
+
+    def _pass(self, targets, crawl_unit, label_of, pass_name):
+        """targets를 차례로 수집. 반환: (실패한 단위 목록, {중단 사유: 시도하지 못한 단위 목록})"""
+        failed, aborted = [], {}
+        failed_in_a_row = 0
+        for idx, unit in enumerate(targets):
+            label = label_of(unit)
+            try:
+                if self._run_once(unit, crawl_unit, label):
+                    failed_in_a_row = 0
+                    continue
+                print(f"[{label}] {pass_name} 실패 → 나중에 다시 시도할 목록에 추가")
+                failed.append(unit)
+                failed_in_a_row += 1
+                # 단위 2개가 연달아 통째로 실패하면 사이트 접속부터 다시 확인 → 안 되면 남은 단위는 시도하지 않음
+                if failed_in_a_row >= 2:
+                    if not self._check_site():
+                        print(f"::error::[{self.name}] 수집 도중 사이트가 열리지 않게 되었습니다. "
+                              "'Re-run failed jobs'로 다시 실행해 주세요.")
+                        aborted["사이트 접속 불가"] = targets[idx + 1:]
+                        return failed, aborted
+                    failed_in_a_row = 0
+            except DeadlineReached:
+                print(f"::warning::[{self.name}] 제한 시간 {self.time_limit_min:g}분이 지나 수집을 멈추고 결과를 저장합니다.")
+                aborted["시간 초과"] = targets[idx:]
+                return failed, aborted
+            finally:
+                self.rec.save()  # 단위 하나 끝날 때마다 저장
+        return failed, aborted
+
+    # ---------- 실행
+    def run(self, units, crawl_unit, label_of=str):
+        """units 전체를 1·2회차로 수집하고 rec.finish()로 마무리 (프로세스 종료)"""
+        units = list(units)
+        if not self._check_site():
+            print(f"::error::[{self.name}] 이 러너에서 사이트가 열리지 않습니다. 사이트가 이 IP를 막았거나 응답이 없는 상태입니다. "
+                  "Actions 화면에서 'Re-run failed jobs'로 다른 러너에서 다시 실행해 주세요.")
+            for u in units:
+                self.rec.unit_failed(f"{label_of(u)} (사이트 접속 불가)")
+            quit_driver(self.driver)
+            self.rec.finish()
+
+        # 1회차
+        failed, aborted = self._pass(units, crawl_unit, label_of, "1회차")
+
+        # 2회차: 실패한 단위 + 건너뛴 사람이 있는 단위 (시간 초과·접속 불가로 멈췄으면 생략)
+        skipped = self.rec.given_up_keys()
+        if (failed or skipped) and not aborted:
+            retry_from = {}
+            for key in skipped:
+                unit, page = self.where.get(key, (None, None))
+                if unit is None:
+                    continue
+                page = page or 1
+                retry_from[unit] = min(retry_from.get(unit, page), page)
+            for unit, page in retry_from.items():
+                self.progress[unit] = min(self.progress.get(unit, page), page) if unit in failed else page
+            wanted = set(failed) | set(retry_from)
+            targets = [u for u in units if u in wanted]
+
+            print(f"[{self.name}] 2회차 대상: 실패한 단위 {[label_of(u) for u in failed]}, "
+                  f"건너뛴 사람 {len(skipped)}명 {[k[0] for k in skipped]} → "
+                  f"{RETRY_PASS_WAIT}초 뒤 새 브라우저로 다시 시도합니다.")
+            self.rec.allow_retry(skipped)
+            quit_driver(self.driver)
+            self.driver = None
+            time.sleep(RETRY_PASS_WAIT)
+
+            retry_failed, aborted = self._pass(targets, crawl_unit, label_of, "2회차")
+            failed = [u for u in retry_failed if u in failed]  # 1회차에 성공한 단위는 결과가 이미 있음
+            for key in skipped:  # 2회차에서 시도도 못 한 사람은 원래대로 '건너뜀'
+                if not self.rec.is_done(key) and self.rec.fail[key] == 0:
+                    self.rec.fail[key] = MAX_PERSON_FAIL
+            recovered = [k[0] for k in skipped if self.rec.is_done(k)]
+            if recovered:
+                print(f"[{self.name}] 2회차에서 건너뛰었던 사람 {len(recovered)}명을 수집했습니다: {recovered}")
+
+        # 끝까지 실패한 것만 최종 기록
+        for u in failed:
+            self.rec.unit_failed(label_of(u))
+        for reason, left in aborted.items():
+            for u in left:
+                self.rec.unit_failed(f"{label_of(u)} ({reason})")
+        quit_driver(self.driver)
+        self.rec.finish()

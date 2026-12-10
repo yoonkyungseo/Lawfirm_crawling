@@ -5,16 +5,20 @@ warnings.filterwarnings('ignore')
 import tqdm
 from selenium.webdriver.common.by import By
 
-from crawl_utils import Recorder, create_driver, load_previous, quit_driver, recover, reraise_if_dead
+from crawl_utils import PageNotUpdated, Recorder, Runner, load_previous, page_opens, reraise_if_dead, wait_until
 
 # 화우 크롤링 코드
 company = "화우"
 URL = "https://www.hwawoo.com/kor/professionals/members?lang=ko"
-MAX_ATTEMPTS = 5      # 목록 전체 재시도 횟수 (재시도 시 이미 수집한 사람은 건너뜀)
+MAX_ATTEMPTS = 5      # 목록 전체 시도 횟수 (재시도 시 이미 수집한 사람은 건너뜀)
 MAX_MORE_CLICK = 300  # 더보기 무한 반복 방지
 
 df_old, old_exist_data = load_previous("Hwawoo")
 rec = Recorder("Hwawoo", df_old)
+
+
+def count_items(driver):
+    return len(driver.find_elements(By.XPATH, '//*[@id="contentsList"]/div'))
 
 
 def open_list(driver):
@@ -34,8 +38,16 @@ def open_list(driver):
         driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", button)
         time.sleep(2)
         if button.is_displayed():
+            before = count_items(driver)
             driver.execute_script("arguments[0].click();", button)
             time.sleep(3)
+            # 목록이 실제로 늘어났는지 확인 (느릴 때 최대 30초 대기, 안 늘면 한 번 더 누름)
+            if not wait_until(lambda: count_items(driver) > before):
+                print("  더보기 후 목록이 늘지 않아 한 번 더 누릅니다.")
+                if button.is_displayed():
+                    driver.execute_script("arguments[0].click();", button)
+                if not wait_until(lambda: count_items(driver) > before) and button.is_displayed():
+                    raise PageNotUpdated(f"더보기를 눌러도 목록이 {before}명에서 늘지 않습니다")
         else:
             # 로딩 중이라 잠깐 안 보이는 경우가 있어 한 번 더 확인
             time.sleep(3)
@@ -138,11 +150,13 @@ def parse_detail(driver):
     }
 
 
-def crawl(driver):
+def crawl(driver, unit, runner):
+    """화우는 목록 전체가 한 단위 (더보기로 전부 펼친 뒤 차례로 수집)"""
     open_list(driver)
     pf_lst = driver.find_elements(By.XPATH, '//*[@id="contentsList"]/div')
     print(f"목록 {len(pf_lst)}명")
     for i in tqdm.tqdm(range(1, len(pf_lst) + 1)):
+        runner.check_time()
         pf = driver.find_element(By.XPATH, f'//*[@id="contentsList"]/div[{i}]')
         driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'});", pf)  # 크롤링 pf로 화면 스크롤
         time.sleep(1)
@@ -173,25 +187,14 @@ def crawl(driver):
             driver.back()
             time.sleep(3)
         except Exception:
-            rec.record_fail(key)
+            runner.person_failed(key, unit)
             raise  # 화면 상태를 알 수 없으므로 목록부터 다시 (이미 수집한 사람은 건너뜀)
 
 
 def main():
-    driver = None
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            if driver is None:
-                driver = create_driver()
-            crawl(driver)
-            break
-        except Exception as e:
-            driver = recover(driver, e, "화우 목록", attempt, MAX_ATTEMPTS)
-    else:
-        rec.unit_failed("전체 목록")
-    quit_driver(driver)
-    rec.finish()
-
+    # 재시도·2회차·접속 확인·제한 시간은 공통 엔진(Runner)이 처리
+    runner = Runner("화우", rec, site_check=page_opens(URL), max_attempts=MAX_ATTEMPTS)
+    runner.run(["전체 목록"], crawl)
 
 if __name__ == "__main__":
     main()

@@ -3,13 +3,12 @@ import traceback
 import warnings
 warnings.filterwarnings('ignore')
 
-import tqdm
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from crawl_utils import (Recorder, create_driver, is_driver_dead, load_previous, quit_driver, recover,
-                         reraise_if_dead)
+from crawl_utils import (PageNotUpdated, Recorder, Runner, create_driver, is_driver_dead, load_previous,
+                         recover, reraise_if_dead, wait_until)
 
 # 세종 크롤링 코드
 company = "세종"
@@ -26,6 +25,13 @@ def open_member_page(driver):
     driver.get(URL)
     driver.maximize_window()
     time.sleep(10)
+
+
+def site_check(driver):
+    """접속 확인: 기존과 같은 방식으로 페이지를 열고(10초 대기) 카테고리 목록이 보이면 성공"""
+    open_member_page(driver)
+    if not driver.find_elements(By.XPATH, '//*[@id="bizCode"]/option'):
+        raise RuntimeError("카테고리 목록이 보이지 않습니다")
 
 
 def count_categories(driver):
@@ -195,17 +201,62 @@ def select_category(driver, category):
     time.sleep(3)
 
 
-def crawl_category(driver, category, reload_page):
-    if reload_page:  # 재시도일 때만 페이지를 새로 열어 깨끗한 상태에서 시작
+def first_item_name(driver):
+    """목록 첫 사람 이름 (페이지가 실제로 바뀌었는지 확인용)"""
+    return driver.find_element(By.CSS_SELECTOR, 'li.data-item a.text').text
+
+
+def goto_next_page(driver, page_num):
+    """다음 페이지(page_num + 1)로 이동. 더 이상 넘어갈 페이지가 없으면 False.
+    기존 코드의 판단 방식 그대로 + 목록이 실제로 바뀌었는지 확인 (최대 30초, 안 바뀌면 한 번 더 누름)"""
+    try:
+        exist_next = driver.find_element(By.CSS_SELECTOR, 'span.direction a.next')
+        if not exist_next:  # 다음으로 넘어갈 페이지가 없으면
+            return False
+        pagination = driver.find_element(By.CSS_SELECTOR, 'span.pagination')
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pagination)
+        click_page = pagination.find_element(By.XPATH, f'.//a[normalize-space()="{page_num + 1}"]')
+        old_name = first_item_name(driver)
+        print(f"{click_page.get_attribute("textContent")}페이지를 클릭합니다.")
+        driver.execute_script("arguments[0].click();", click_page)
+        time.sleep(2)
+    except Exception as e:
+        reraise_if_dead(e)  # 드라이버 오류를 '마지막 페이지'로 착각하지 않도록
+        return False
+
+    if not wait_until(lambda: first_item_name(driver) != old_name):
+        print(f"  {page_num + 1}페이지 목록이 안 바뀌어 한 번 더 누릅니다.")
+        try:
+            driver.execute_script("arguments[0].click();", click_page)
+        except Exception as e:
+            reraise_if_dead(e)
+        if not wait_until(lambda: first_item_name(driver) != old_name):
+            raise PageNotUpdated(f"{page_num + 1}페이지로 넘어가지 않습니다 (첫 사람: {old_name})")
+    return True
+
+
+def crawl_category(driver, category, runner):
+    """카테고리 하나 수집. 재시도 때는 runner가 기억한 페이지부터 이어서 진행"""
+    if runner.needs_reload:  # 재시도이거나 새 브라우저일 때만 페이지를 새로 열어 깨끗한 상태에서 시작
         open_member_page(driver)
     print(f"{category - 1}번째 카테고리를 크롤링합니다.")
     page_num = 1  # 뒤에서 page 넘길 때 사용하는 page_number
     select_category(driver, category)
 
+    resume_page = runner.resume_page(category)
+    if resume_page > 1:
+        print(f"  {resume_page}페이지부터 이어서 진행합니다.")
+    while page_num < resume_page:  # 이미 끝낸 페이지는 읽지 않고 넘김
+        if not goto_next_page(driver, page_num):
+            return
+        page_num += 1
+
     while True:
+        runner.set_page(category, page_num)
         # 주요구성원, 구성원 상관없이 화면에 뜨는 모든 pf 정보 가져옴
         pf_lst = driver.find_elements(By.CSS_SELECTOR, 'li.data-item')  # 구성원 리스트
         for pf in pf_lst:
+            runner.check_time()
             driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pf)  # 크롤링 pf로 화면 스크롤
             time.sleep(0.5)
             pf_name = pf.find_element(By.CSS_SELECTOR, 'a.text')
@@ -237,7 +288,7 @@ def crawl_category(driver, category, reload_page):
                     break
                 except Exception as e:
                     if is_driver_dead(e):
-                        rec.record_fail(key)
+                        runner.person_failed(key, category, page_num)
                         raise  # 새로고침으로 해결 안 됨 → 드라이버 재시작
                     print(f"오류 발생: {type(e).__name__} ({try_cnt}/{MAX_DETAIL_TRY})")
                     print("-" * 30)
@@ -247,46 +298,23 @@ def crawl_category(driver, category, reload_page):
                     driver.refresh()
                     time.sleep(4)
             else:
-                # 6번 모두 실패: 이 사람은 건너뛰고, 상세 페이지에 남아 있으므로 카테고리를 다시 엶
+                # 6번 모두 실패: 이 사람은 건너뛰고(2회차에 다시 시도), 상세 페이지에 남아 있으므로 카테고리를 다시 엶
+                runner.person_failed(key, category, page_num)
                 rec.give_up(key)
                 raise RuntimeError(f"{name} 상세 수집 {MAX_DETAIL_TRY}회 실패 → 카테고리 재진입")
 
-        # 페이지가 넘어갈 수 있으면 다음 페이지로 이동, 더이상 넘어갈 페이지가 없으면 while문 break
-        try:
-            exist_next = driver.find_element(By.CSS_SELECTOR, 'span.direction a.next')
-            if exist_next:  # 다음으로 넘어갈 페이지가 있으면
-                page_num += 1
-                pagination = driver.find_element(By.CSS_SELECTOR, 'span.pagination')
-                driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pagination)
-                click_page = pagination.find_element(By.XPATH, f'.//a[normalize-space()="{page_num}"]')
-                print(f"{click_page.get_attribute("textContent")}페이지를 클릭합니다.")
-                driver.execute_script("arguments[0].click();", click_page)
-                time.sleep(2)
-            else:
-                break
-        except Exception as e:
-            reraise_if_dead(e)  # 드라이버 오류를 '마지막 페이지'로 착각하지 않도록
+        # 페이지가 넘어갈 수 있으면 다음 페이지로 이동, 더이상 넘어갈 페이지가 없으면 끝
+        if not goto_next_page(driver, page_num):
             break
+        page_num += 1
 
 
 def main():
     n_categories, driver = count_categories(None)
-    for category in tqdm.tqdm(range(2, n_categories + 1)):
-        for attempt in range(1, MAX_ATTEMPTS + 1):
-            try:
-                fresh = driver is None
-                if fresh:
-                    driver = create_driver()
-                crawl_category(driver, category, reload_page=(attempt > 1 or fresh))
-                break
-            except Exception as e:
-                driver = recover(driver, e, f"카테고리 {category}", attempt, MAX_ATTEMPTS)
-        else:
-            rec.unit_failed(f"카테고리 {category}")
-        rec.save()  # 카테고리 하나 끝날 때마다 중간 저장
-    quit_driver(driver)
-    rec.finish()
-
+    # 재시도·2회차·접속 확인·제한 시간은 공통 엔진(Runner)이 처리
+    runner = Runner("세종", rec, site_check=site_check, max_attempts=MAX_ATTEMPTS)
+    runner.driver = driver  # 카테고리 개수를 셀 때 연 페이지를 그대로 이어서 사용 (기존 흐름)
+    runner.run(range(2, n_categories + 1), crawl_category, label_of=lambda c: f"카테고리 {c}")
 
 if __name__ == "__main__":
     main()
