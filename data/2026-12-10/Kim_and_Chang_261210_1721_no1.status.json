@@ -1,19 +1,10 @@
 {
   "prefix": "Kim_and_Chang_no1",
   "running": false,
-  "started_at": "2026-12-10 17:22:28",
-  "finished_at": "2026-12-10 17:33:30",
-  "collected": 0,
-  "failed_units": [
-    "li[1] (사이트 접속 불가)",
-    "li[2] (사이트 접속 불가)",
-    "li[3] (사이트 접속 불가)",
-    "li[4] (사이트 접속 불가)",
-    "li[5] (사이트 접속 불가)",
-    "li[6] (사이트 접속 불가)",
-    "li[7] (사이트 접속 불가)",
-    "li[8] (사이트 접속 불가)"
-  ],
+  "started_at": "2026-12-11 09:42:26",
+  "finished_at": "2026-12-11 12:31:04",
+  "collected": 561,
+  "failed_units": [],
   "skipped_people": [],
-  "complete": false
+  "complete": true
 }
