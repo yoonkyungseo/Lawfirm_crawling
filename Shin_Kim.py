@@ -1,3 +1,4 @@
+import re
 import time
 import traceback
 import warnings
@@ -201,38 +202,96 @@ def select_category(driver, category):
     time.sleep(3)
 
 
-def first_item_name(driver):
-    """목록 첫 사람 이름 (페이지가 실제로 바뀌었는지 확인용)"""
-    return driver.find_element(By.CSS_SELECTOR, 'li.data-item a.text').text
+def page_signature(driver):
+    """화면에 보이는 모든 구성원 이름 (현재 페이지 표시가 없을 때의 보조 확인용)"""
+    return tuple(a.text for a in driver.find_elements(By.CSS_SELECTOR, 'li.data-item a.text'))
+
+
+def current_page_number(driver):
+    """페이지 번호 중 class="current"가 붙은 번호 (없으면 None)"""
+    cur = driver.find_elements(By.CSS_SELECTOR, 'span.pagination a.current')
+    return cur[0].get_attribute("textContent").strip() if cur else None
+
+
+def open_link(driver, el):
+    """링크면 주소로 바로 이동(가장 확실), 주소가 없으면 기존처럼 자바스크립트 클릭"""
+    href = el.get_attribute("href") or ""
+    if "page=" in href:
+        driver.get(href)
+    else:
+        driver.execute_script("arguments[0].click();", el)
+
+
+def wait_page(driver, target, old_sig):
+    """target 페이지로 바뀌었는지: 현재 페이지 표시(class="current")가 target이면 성공.
+    표시를 못 찾으면 목록 전체가 바뀌었는지로 판단"""
+    def changed():
+        cur = current_page_number(driver)
+        if cur is not None:
+            return cur == str(target) and bool(page_signature(driver))
+        sig = page_signature(driver)
+        return bool(sig) and sig != old_sig
+    return wait_until(changed)
+
+
+def jump_to_page(driver, target):
+    """재시도 때 이어서 할 페이지로 바로 이동. 페이지 주소의 page 값(0부터 시작)만 바꿔서 엶.
+    성공하면 True, 링크 주소를 못 찾거나 안 열리면 False (그때는 한 장씩 넘김)"""
+    links = driver.find_elements(By.CSS_SELECTOR, 'span.pagination a')
+    href = links[0].get_attribute("href") if links else ""
+    if not href or not re.search(r"[?&]page=\d+", href):
+        return False
+    old = page_signature(driver)
+    driver.get(re.sub(r"([?&]page=)\d+", rf"\g<1>{target - 1}", href, count=1))
+    time.sleep(2)
+    return wait_page(driver, target, old)
 
 
 def goto_next_page(driver, page_num):
     """다음 페이지(page_num + 1)로 이동. 더 이상 넘어갈 페이지가 없으면 False.
-    기존 코드의 판단 방식 그대로 + 목록이 실제로 바뀌었는지 확인 (최대 30초, 안 바뀌면 한 번 더 누름)"""
+    - 다음 번호 링크가 보이면 그 주소로 이동 (번호 묶음의 끝이라 안 보이면 '다음' 버튼)
+    - 이동 후 현재 페이지 표시가 바뀌었는지 확인 (최대 30초, 안 바뀌면 한 번 더)"""
+    target = page_num + 1
     try:
-        exist_next = driver.find_element(By.CSS_SELECTOR, 'span.direction a.next')
-        if not exist_next:  # 다음으로 넘어갈 페이지가 없으면
+        nexts = driver.find_elements(By.CSS_SELECTOR, 'span.direction a.next')
+        if not nexts:  # 다음으로 넘어갈 페이지가 없으면
+            return False
+        exist_next = nexts[0]
+        if "disabled" in (exist_next.get_attribute("class") or ""):
             return False
         pagination = driver.find_element(By.CSS_SELECTOR, 'span.pagination')
         driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", pagination)
-        click_page = pagination.find_element(By.XPATH, f'.//a[normalize-space()="{page_num + 1}"]')
-        old_name = first_item_name(driver)
-        print(f"{click_page.get_attribute("textContent")}페이지를 클릭합니다.")
-        driver.execute_script("arguments[0].click();", click_page)
+        links = pagination.find_elements(By.XPATH, f'.//a[normalize-space()="{target}"]')
+        old = page_signature(driver)
+        if links:
+            click_target, via_next = links[0], False
+            print(f"{links[0].get_attribute("textContent").strip()}페이지를 클릭합니다.")
+        else:
+            click_target, via_next = exist_next, True
+            print(f"{target}페이지 번호가 보이지 않아 '다음' 버튼을 누릅니다.")
+        open_link(driver, click_target)
         time.sleep(2)
     except Exception as e:
         reraise_if_dead(e)  # 드라이버 오류를 '마지막 페이지'로 착각하지 않도록
         return False
 
-    if not wait_until(lambda: first_item_name(driver) != old_name):
-        print(f"  {page_num + 1}페이지 목록이 안 바뀌어 한 번 더 누릅니다.")
-        try:
-            driver.execute_script("arguments[0].click();", click_page)
-        except Exception as e:
-            reraise_if_dead(e)
-        if not wait_until(lambda: first_item_name(driver) != old_name):
-            raise PageNotUpdated(f"{page_num + 1}페이지로 넘어가지 않습니다 (첫 사람: {old_name})")
-    return True
+    if wait_page(driver, target, old):
+        return True
+
+    print(f"  {target}페이지로 안 바뀌어 한 번 더 시도합니다. (현재 표시: {current_page_number(driver)})")
+    try:
+        links = driver.find_elements(By.XPATH, f'//span[contains(@class,"pagination")]//a[normalize-space()="{target}"]')
+        if links:
+            open_link(driver, links[0])
+        elif not jump_to_page(driver, target) and via_next:
+            # 번호도 없고 주소로도 못 가고 '다음' 버튼으로도 그대로면 마지막 페이지로 판단 (기존 코드와 같은 결론)
+            print(f"  '다음' 버튼을 눌러도 그대로라 {page_num}페이지를 마지막으로 봅니다.")
+            return False
+    except Exception as e:
+        reraise_if_dead(e)
+    if wait_page(driver, target, old):
+        return True
+    raise PageNotUpdated(f"{target}페이지로 넘어가지 않습니다 (현재 표시: {current_page_number(driver)})")
 
 
 def crawl_category(driver, category, runner):
@@ -246,7 +305,9 @@ def crawl_category(driver, category, runner):
     resume_page = runner.resume_page(category)
     if resume_page > 1:
         print(f"  {resume_page}페이지부터 이어서 진행합니다.")
-    while page_num < resume_page:  # 이미 끝낸 페이지는 읽지 않고 넘김
+        if jump_to_page(driver, resume_page):  # 페이지 주소로 바로 이동
+            page_num = resume_page
+    while page_num < resume_page:  # 주소로 못 갔으면 한 장씩 넘김 (목록은 읽지 않음)
         if not goto_next_page(driver, page_num):
             return
         page_num += 1
