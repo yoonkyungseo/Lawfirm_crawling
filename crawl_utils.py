@@ -7,7 +7,6 @@
 """
 import json
 import os
-import re
 import sys
 import time
 import traceback
@@ -24,6 +23,9 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from urllib3.exceptions import HTTPError as Urllib3HTTPError  # ReadTimeoutError, ProtocolError, MaxRetryError의 부모
 from webdriver_manager.chrome import ChromeDriverManager
+
+# 파일 이름·실행 날짜 규칙은 file_rules.py 한 곳에서 관리 (병합 스크립트도 같은 규칙을 씀)
+from file_rules import find_latest_result, run_info
 
 COLUMNS = ['company', 'name', 'job', 'call', 'email', 'introduction', 'related_fields', 'career', 'education',
            'eligibility', 'awards', 'assessment', 'performance', 'language', 'activity', 'url', 'new']
@@ -117,47 +119,6 @@ def recover(driver, e, label, attempt, max_attempts, wait=None):
         quit_driver(driver)
         return None
     return driver
-
-
-# ---------------------------------------------------------------- 실행 정보
-def run_info():
-    """
-    이번 실행의 (날짜 폴더 'YYYY-MM-DD', 'YYMMDD', 실행 꼬리표).
-    - Actions에서는 prepare job이 정한 RUN_DATE / RUN_SUFFIX를 모든 job이 똑같이 씀
-      (오늘 첫 실행이면 RUN_SUFFIX="", 같은 날 두 번째부터는 "_HHMM")
-    - 로컬 실행처럼 값이 없으면 날짜는 오늘, 꼬리표는 None(= Recorder가 파일 존재 여부로 판단)
-    """
-    date_folder = os.environ.get("RUN_DATE") or datetime.now().strftime("%Y-%m-%d")
-    yymmdd = date_folder.replace("-", "")[2:]
-    run_suffix = os.environ.get("RUN_SUFFIX")
-    if run_suffix and not re.fullmatch(r"_\d{4}", run_suffix):
-        raise ValueError(f"RUN_SUFFIX 형식이 올바르지 않습니다: {run_suffix!r} (예: _1625)")
-    return date_folder, yymmdd, run_suffix
-
-
-def result_pattern(prefix):
-    """결과 파일명: {prefix}_YYMMDD.csv 또는 {prefix}_YYMMDD_HHMM.csv (분할 파일 _no1 등은 제외)"""
-    return re.compile(rf"^{re.escape(prefix)}_(\d{{6}})(?:_(\d{{4}}))?\.csv$")
-
-
-def find_latest_result(prefix, before_folder):
-    """before_folder(YYYY-MM-DD)보다 이전 날짜 중, 해당 로펌 결과 파일이 있는 가장 최근 폴더의
-    가장 마지막 실행 파일 경로. 같은 날 여러 번 돌렸다면 _HHMM이 가장 늦은 것(꼬리표 없는 파일이 첫 실행)."""
-    pat = result_pattern(prefix)
-    try:
-        folders = sorted((f for f in os.listdir('data')
-                          if os.path.isdir(os.path.join('data', f)) and f < before_folder), reverse=True)
-    except FileNotFoundError:
-        return None
-    for f in folders:
-        runs = []
-        for name in os.listdir(os.path.join('data', f)):
-            m = pat.match(name)
-            if m:
-                runs.append((m.group(2) or "0000", name))
-        if runs:
-            return os.path.join('data', f, max(runs)[1])
-    return None
 
 
 # ---------------------------------------------------------------- 이전 결과
@@ -314,9 +275,9 @@ class Recorder:
 #   1회차: 모든 단위를 차례로. 단위마다 max_attempts번 시도 (멈춘 브라우저는 재시작)
 #   2회차: 1회차에서 실패한 단위 + 건너뛴 사람이 있는 단위만 다시
 #          (실패했던 페이지 / 건너뛴 사람이 있던 페이지부터 이어서)
-#   시작 전 사이트 접속 확인, 단위 2개 연속 실패 시 재확인, 제한 시간(기본 320분)
+#   시작 전 사이트 접속 확인, 단위 2개 연속 실패 시 재확인, 제한 시간(기본 335분)
 
-TIME_LIMIT_MIN = 320       # Actions job 제한(340분)보다 짧게
+TIME_LIMIT_MIN = 335       # Actions job 제한(350분)보다 짧게
 RETRY_PASS_WAIT = 60       # 1회차가 끝나고 2회차 시작 전 대기(초)
 PAGE_CHANGE_TIMEOUT = 30   # 페이지 넘기기/더보기 후 목록이 바뀔 때까지 기다리는 최대 시간(초)
 

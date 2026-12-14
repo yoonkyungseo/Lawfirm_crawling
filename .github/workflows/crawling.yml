@@ -42,7 +42,6 @@ jobs:
     env:
       RUN_DATE: ${{ needs.prepare.outputs.run_date }}
       RUN_SUFFIX: ${{ needs.prepare.outputs.run_suffix }}
-      TIME_LIMIT_MIN: 335
     strategy:
       fail-fast: false
       matrix:
@@ -137,8 +136,16 @@ jobs:
           merge-multiple: true
           path: .            # artifact 안에 data/YYYY-MM-DD/... 구조가 그대로 들어 있음
 
+      # 병합이 실패해도(예: 김앤장 결과가 하나도 없음) 다음 단계와 커밋은 계속 진행
+      # → 다른 로펌 결과까지 저장되지 않는 일을 막음. 실패 사실은 Actions 화면에 표시됨
       - name: Merge Kim & Chang
+        continue-on-error: true
         run: python merge_Kim_and_Chang.py --parts 10
+
+      # 5개 로펌 결과를 All_Lawfirms_YYMMDD[_HHMM].csv 하나로 합침 (빠진 로펌은 경고에 이름 표시)
+      - name: Merge all law firms
+        continue-on-error: true
+        run: python merge_all.py --kc-parts 10
 
       - name: Commit and push
         run: |

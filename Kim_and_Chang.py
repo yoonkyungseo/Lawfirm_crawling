@@ -347,7 +347,7 @@ def main():
     parser.add_argument("--end", type=int, default=None, help="끝 li 번호 (미포함). 생략하면 끝까지")
     parser.add_argument("--tag", required=True, help="출력 파일명 꼬리표 (예: no1)")
     parser.add_argument("--time-limit", type=float, default=None,
-                        help="이 시간(분)이 지나면 수집을 멈추고 결과를 저장 (기본 320분)")
+                        help="이 시간(분)이 지나면 수집을 멈추고 결과를 저장 (기본 335분)")
     args = parser.parse_args()
 
     # 이전 명단을 넘기지 않음 → 이 스크립트는 퇴사 판정을 하지 않고, merge에서 전체를 모아 판정
