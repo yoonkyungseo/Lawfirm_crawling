@@ -38,10 +38,11 @@ jobs:
   crawl:
     needs: prepare
     runs-on: ubuntu-24.04
-    timeout-minutes: 340          # job당 6시간 제한 전에 끝내고 결과 업로드할 여유 확보
+    timeout-minutes: 350          # job당 6시간 제한 전에 끝내고 결과 업로드할 여유 확보
     env:
       RUN_DATE: ${{ needs.prepare.outputs.run_date }}
       RUN_SUFFIX: ${{ needs.prepare.outputs.run_suffix }}
+      TIME_LIMIT_MIN: 335
     strategy:
       fail-fast: false
       matrix:
