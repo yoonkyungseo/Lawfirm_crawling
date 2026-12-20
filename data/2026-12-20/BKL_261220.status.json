@@ -1,0 +1,10 @@
+{
+  "prefix": "BKL",
+  "running": false,
+  "started_at": "2026-12-20 12:21:34",
+  "finished_at": "2026-12-20 14:36:09",
+  "collected": 900,
+  "failed_units": [],
+  "skipped_people": [],
+  "complete": true
+}
