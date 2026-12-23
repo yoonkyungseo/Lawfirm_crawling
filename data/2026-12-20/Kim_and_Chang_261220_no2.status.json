@@ -1,8 +1,8 @@
 {
   "prefix": "Kim_and_Chang_no2",
   "running": false,
-  "started_at": "2026-12-20 12:21:29",
-  "finished_at": "2026-12-20 12:32:30",
+  "started_at": "2026-12-23 09:39:40",
+  "finished_at": "2026-12-23 09:50:33",
   "collected": 0,
   "failed_units": [
     "li[9] (사이트 접속 불가)",
